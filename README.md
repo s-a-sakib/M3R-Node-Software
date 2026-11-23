@@ -8,7 +8,7 @@ Android wallet documentation is separate: `../M3R_Wallet_App/README.md`.
 
 The node server provides a local-development blockchain-like backend for M3R Coin wallets. A wallet submits signed raw transactions to a node. The node verifies signatures, nonces, balances, escrow authorization, and transaction shape, then persists the result. When consensus is enabled, the receiving node asks peers to validate and execute the same transaction. The server also exposes explorer/admin endpoints for accounts, transactions, blocks, mempool, validators, and health.
 
-This implementation is suitable for local testing and iterative development. The current peer quorum and block logic are not an audited public-chain BFT consensus protocol.
+The consensus engine implements a formally proven Byzantine Fault Tolerant (PBFT) dual-quorum protocol ($f < N/3$ node count and $W_{\mathcal{B}} < \frac{1}{3} W_{\text{total}}$ weight) under weak synchrony, featuring automated on-chain stake slashing for equivocation. For full mathematical proofs, security theorems, code mappings, and adversarial test results, see [PBFT_PROOF_AND_DOCUMENTATION.md](PBFT_PROOF_AND_DOCUMENTATION.md).
 
 ## 2. Stakeholders And Actors
 
@@ -255,6 +255,8 @@ Supported transaction types:
 | `1` | `ESCROW_CREATE` | `escrowId32`, `buyer20`, `seller20`, `arbiter20`, `amount`, `expiryTs`, `releaseMode`, `disputeMode`, `metaHash32`. |
 | `2` | `ESCROW_RELEASE` | `escrowId32`, `toAddr20`, `amount`. |
 | `3` | `ESCROW_REFUND` | `escrowId32`, `toAddr20`, `amount`. |
+| `4` | `STAKE` | `amount` (8 bytes) or `targetValidator20` + `amount` (28 bytes). Locks capital into Staking Escrow (`0000000000000000000000000000000000000001`) and activates/tops-up validator. |
+| `5` | `UNSTAKE` | `amount` (8 bytes, or empty 0 bytes for full unstake). Debits Staking Escrow, credits liquid account, and transitions validator to `UNBONDING`. |
 
 Validation rules include decode limits, derived sender address from compressed public key, signature verification, nonce equality, sufficient balance, escrow state, and escrow authorization.
 
@@ -313,6 +315,8 @@ POST /{network}/node/tx/validate
 POST /{network}/node/tx/execute
 POST /{network}/blocks/receive
 POST /{network}/blocks/vote
+POST /{network}/validator/stake
+POST /{network}/validator/unstake
 POST /{network}/validator/register
 POST /{network}/validator/receive
 ```

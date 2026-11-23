@@ -13,6 +13,6 @@ import java.util.List;
 public class ConsensusProperties {
     private boolean enabled = false;
     private List<String> peers = new ArrayList<>();
-    private long timeoutMs = 2500;
+    private long timeoutMs = 10000;
     private String sharedSecret = "";
 }

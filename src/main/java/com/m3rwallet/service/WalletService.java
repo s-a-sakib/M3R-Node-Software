@@ -3,6 +3,7 @@ package com.m3rwallet.service;
 import com.m3rwallet.entity.Account;
 import com.m3rwallet.entity.Escrow;
 import com.m3rwallet.entity.Transaction;
+import com.m3rwallet.entity.Validator;
 import com.m3rwallet.util.AddressUtil;
 import com.m3rwallet.util.CryptoUtil;
 import com.m3rwallet.util.TxDecoder;
@@ -15,15 +16,19 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Isolation;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class WalletService {
+    public static final String STAKING_ESCROW_ADDRESS = "0000000000000000000000000000000000000001";
+
     public record VerifiedTxInfo(String senderAddress, BigInteger nonce) {}
 
     private static final int TX_HASH_LOCK_STRIPES = 4096;
@@ -43,6 +48,27 @@ public class WalletService {
 
     @Autowired(required = false)
     private com.m3rwallet.repository.TransactionRepository transactionRepository;
+
+    @Autowired(required = false)
+    private com.m3rwallet.repository.ValidatorRepository validatorRepository;
+
+    @Autowired(required = false)
+    private com.m3rwallet.repository.ValidatorWeightRepository validatorWeightRepository;
+
+    @Value("${app.validator.minimum-stake:1000}")
+    private long minimumStake = 1000L;
+
+    public void setValidatorRepository(com.m3rwallet.repository.ValidatorRepository validatorRepository) {
+        this.validatorRepository = validatorRepository;
+    }
+
+    public void setValidatorWeightRepository(com.m3rwallet.repository.ValidatorWeightRepository validatorWeightRepository) {
+        this.validatorWeightRepository = validatorWeightRepository;
+    }
+
+    public void setMinimumStake(long minimumStake) {
+        this.minimumStake = minimumStake;
+    }
 
     @Value("${app.broadcast-fee:100}")
     private long broadcastFee;
@@ -144,12 +170,12 @@ public class WalletService {
         return account == null || account.getNonce() == null ? 0L : account.getNonce();
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public String executeTransaction(String network, String rawTxHex, String pubKeyCompressedHex) {
         return executeTransaction(network, rawTxHex, pubKeyCompressedHex, null);
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public String executeTransaction(String network, String rawTxHex, String pubKeyCompressedHex, String broadcasterAddress) {
         TxDecoder.ParsedTx tx = parseAndVerifyTransaction(rawTxHex, pubKeyCompressedHex);
         String txHash = computeTxHash(rawTxHex);
@@ -199,6 +225,9 @@ public class WalletService {
         String recipientAddress = tx.getParsedPayload() != null ? tx.getParsedPayload().getToAddr() : null;
         if (recipientAddress == null && tx.getParsedPayload() != null) {
             recipientAddress = tx.getParsedPayload().getSeller();
+        }
+        if (tx.getType() == TxDecoder.TYPE_STAKE || tx.getType() == TxDecoder.TYPE_UNSTAKE) {
+            recipientAddress = STAKING_ESCROW_ADDRESS;
         }
         BigInteger amount = tx.getParsedPayload() != null && tx.getParsedPayload().getAmount() != null
                 ? tx.getParsedPayload().getAmount()
@@ -327,14 +356,14 @@ public class WalletService {
     }
 
     private void validateParsedTransactionState(String network, TxDecoder.ParsedTx tx, BigInteger currentBal) {
-        if (tx.getType() == 0 || tx.getType() == 1) {
+        if (tx.getType() == TxDecoder.TYPE_TRANSFER || tx.getType() == TxDecoder.TYPE_ESCROW_CREATE || tx.getType() == TxDecoder.TYPE_STAKE) {
             BigInteger totalCost = tx.getParsedPayload().getAmount().add(tx.getFee());
             if (currentBal.compareTo(totalCost) < 0) {
                 throw new IllegalArgumentException("Insufficient funds");
             }
         }
 
-        if (tx.getType() == 1) {
+        if (tx.getType() == TxDecoder.TYPE_ESCROW_CREATE) {
             Escrow existingEscrow = escrowService.getEscrow(network, tx.getParsedPayload().getEscrowId());
             if (existingEscrow != null) {
                 throw new IllegalArgumentException("Escrow ID exists");
@@ -342,7 +371,7 @@ public class WalletService {
             return;
         }
 
-        if (tx.getType() == 2 || tx.getType() == 3) {
+        if (tx.getType() == TxDecoder.TYPE_ESCROW_RELEASE || tx.getType() == TxDecoder.TYPE_ESCROW_REFUND) {
             String escrowId = tx.getParsedPayload().getEscrowId();
             Escrow escrow = escrowService.getEscrow(network, escrowId);
             if (escrow == null) {
@@ -353,7 +382,7 @@ public class WalletService {
                 throw new IllegalArgumentException("Insufficient fee");
             }
 
-            if (tx.getType() == 2) {
+            if (tx.getType() == TxDecoder.TYPE_ESCROW_RELEASE) {
                 if (!tx.getFromAddr20().equals(escrow.getBuyer())
                         && !tx.getFromAddr20().equals(escrow.getArbiter())) {
                     throw new IllegalArgumentException("Unauthorized");
@@ -375,7 +404,55 @@ public class WalletService {
             return;
         }
 
-        if (tx.getType() != 0) {
+        if (tx.getType() == TxDecoder.TYPE_STAKE) {
+            BigInteger stakeAmount = tx.getParsedPayload().getAmount();
+            if (stakeAmount.compareTo(BigInteger.ZERO) <= 0) {
+                throw new IllegalArgumentException("Stake amount must be positive");
+            }
+            String validatorBase58 = AddressUtil.encodeHex20ToBase58(tx.getFromAddr20());
+            String effectiveValAddr = (validatorBase58 != null && !validatorBase58.isBlank())
+                    ? validatorBase58 : tx.getFromAddr20();
+            boolean exists = false;
+            if (validatorRepository != null) {
+                exists = validatorRepository.findByAddressAndNetwork(effectiveValAddr, network).isPresent()
+                        || (validatorBase58 != null && validatorRepository.findByAddressAndNetwork(tx.getFromAddr20(), network).isPresent());
+            }
+            if (!exists && stakeAmount.compareTo(BigInteger.valueOf(minimumStake)) < 0) {
+                throw new IllegalArgumentException("Stake below minimum requirement: " + stakeAmount + " (min " + minimumStake + ")");
+            }
+            return;
+        }
+
+        if (tx.getType() == TxDecoder.TYPE_UNSTAKE) {
+            if (currentBal.compareTo(tx.getFee()) < 0) {
+                throw new IllegalArgumentException("Insufficient fee");
+            }
+            String validatorBase58 = AddressUtil.encodeHex20ToBase58(tx.getFromAddr20());
+            String effectiveValAddr = (validatorBase58 != null && !validatorBase58.isBlank())
+                    ? validatorBase58 : tx.getFromAddr20();
+            if (validatorRepository != null) {
+                Optional<Validator> valOpt = validatorRepository.findByAddressAndNetwork(effectiveValAddr, network);
+                if (valOpt.isEmpty() && validatorBase58 != null) {
+                    valOpt = validatorRepository.findByAddressAndNetwork(tx.getFromAddr20(), network);
+                }
+                if (valOpt.isEmpty()) {
+                    throw new IllegalArgumentException("No validator registered for: " + effectiveValAddr);
+                }
+                Validator v = valOpt.get();
+                BigDecimal curStake = v.getStakedAmount() != null ? v.getStakedAmount() : BigDecimal.ZERO;
+                if (curStake.compareTo(BigDecimal.ZERO) <= 0) {
+                    throw new IllegalArgumentException("Validator has zero stake to unstake");
+                }
+                BigInteger reqUnstake = tx.getParsedPayload() != null && tx.getParsedPayload().getAmount() != null
+                        ? tx.getParsedPayload().getAmount() : BigInteger.ZERO;
+                if (reqUnstake.compareTo(BigInteger.ZERO) > 0 && curStake.compareTo(new BigDecimal(reqUnstake)) < 0) {
+                    throw new IllegalArgumentException("Requested unstake " + reqUnstake + " exceeds current stake " + curStake);
+                }
+            }
+            return;
+        }
+
+        if (tx.getType() != TxDecoder.TYPE_TRANSFER) {
             throw new IllegalArgumentException("Unknown TxType: " + tx.getType());
         }
     }
@@ -592,6 +669,166 @@ public class WalletService {
             txLedgerService.recordEntry(network, txHash,
                     buyerAddr, "ESCROW_REFUND_RECEIVED",
                     amtStr, "0", tx.getFromAddr20(), buyerAddr, escrowId, now);
+
+        // ====================================================================
+        // STAKE (type = 4) — On-Chain Staking Transaction
+        // ====================================================================
+        } else if (tx.getType() == TxDecoder.TYPE_STAKE) {
+            BigInteger amount = tx.getParsedPayload().getAmount();
+            BigInteger fee = tx.getFee();
+            BigInteger totalCost = amount.add(fee);
+
+            if (currentBal.compareTo(totalCost) < 0) {
+                throw new IllegalArgumentException("Insufficient funds");
+            }
+
+            // 1. Deduct stake + fee from sender's liquid account
+            fromState.setBalance(currentBal.subtract(totalCost).toString());
+            fromState.setNonce(nonceFromUser.longValue());
+            accountService.updateAccountInPlace(fromState, network, tx.getFromAddr20(),
+                    new BigInteger(fromState.getBalance()), fromState.getNonce());
+
+            // 2. Lock stake in Staking Escrow Account
+            String stakingEscrowAddr = STAKING_ESCROW_ADDRESS;
+            Account escrowAccount = accountService.getAccountForUpdate(network, stakingEscrowAddr);
+            if (escrowAccount == null) {
+                escrowAccount = new Account();
+                escrowAccount.setBalance("0");
+                escrowAccount.setNonce(0L);
+            }
+            BigInteger escrowCurBal = new BigInteger(escrowAccount.getBalance());
+            accountService.updateAccountInPlace(escrowAccount, network, stakingEscrowAddr,
+                    escrowCurBal.add(amount), escrowAccount.getNonce());
+
+            // 3. Register or update validator in validators table
+            String validatorBase58 = AddressUtil.encodeHex20ToBase58(tx.getFromAddr20());
+            String effectiveValAddr = (validatorBase58 != null && !validatorBase58.isBlank())
+                    ? validatorBase58 : tx.getFromAddr20();
+
+            Optional<Validator> valOpt = Optional.empty();
+            if (validatorRepository != null) {
+                valOpt = validatorRepository.findByAddressAndNetwork(effectiveValAddr, network);
+                if (valOpt.isEmpty() && validatorBase58 != null) {
+                    valOpt = validatorRepository.findByAddressAndNetwork(tx.getFromAddr20(), network);
+                }
+            }
+
+            Validator v;
+            if (valOpt.isPresent()) {
+                v = valOpt.get();
+                BigDecimal oldStake = v.getStakedAmount() != null ? v.getStakedAmount() : BigDecimal.ZERO;
+                BigDecimal newStake = oldStake.add(new BigDecimal(amount));
+                v.setStakedAmount(newStake);
+                v.setStatus(Validator.ValidatorStatus.ACTIVE);
+                v.setUnbondingStartAt(null);
+                v.setJailedUntil(null);
+            } else {
+                v = Validator.builder()
+                        .address(effectiveValAddr)
+                        .network(network)
+                        .stakedAmount(new BigDecimal(amount))
+                        .reliabilityScoreScaled(0L)
+                        .totalProposals(0L)
+                        .successfulProposals(0L)
+                        .corruptedProposals(0L)
+                        .status(Validator.ValidatorStatus.ACTIVE)
+                        .registeredAt(now)
+                        .build();
+            }
+            if (validatorRepository != null) {
+                validatorRepository.save(v);
+            }
+
+            String amtStr = amount.toString();
+            String feeStr = fee.toString();
+
+            // 4. Ledger: sender sees STAKE, escrow sees STAKE_DEPOSIT
+            txLedgerService.recordEntry(network, txHash,
+                    tx.getFromAddr20(), "STAKE",
+                    amtStr, feeStr, tx.getFromAddr20(), stakingEscrowAddr, null, now);
+            txLedgerService.recordEntry(network, txHash,
+                    stakingEscrowAddr, "STAKE_DEPOSIT",
+                    amtStr, "0", tx.getFromAddr20(), stakingEscrowAddr, null, now);
+
+            log.info("[STAKE][{}] Address {} staked {} coins. Validator status: ACTIVE, stakedAmount={}",
+                    network, effectiveValAddr, amount, v.getStakedAmount());
+
+        // ====================================================================
+        // UNSTAKE (type = 5) — On-Chain Staking Withdrawal
+        // ====================================================================
+        } else if (tx.getType() == TxDecoder.TYPE_UNSTAKE) {
+            BigInteger fee = tx.getFee();
+            if (currentBal.compareTo(fee) < 0) {
+                throw new IllegalArgumentException("Insufficient fee");
+            }
+
+            String validatorBase58 = AddressUtil.encodeHex20ToBase58(tx.getFromAddr20());
+            String effectiveValAddr = (validatorBase58 != null && !validatorBase58.isBlank())
+                    ? validatorBase58 : tx.getFromAddr20();
+
+            Optional<Validator> valOpt = Optional.empty();
+            if (validatorRepository != null) {
+                valOpt = validatorRepository.findByAddressAndNetwork(effectiveValAddr, network);
+                if (valOpt.isEmpty() && validatorBase58 != null) {
+                    valOpt = validatorRepository.findByAddressAndNetwork(tx.getFromAddr20(), network);
+                }
+            }
+            if (valOpt.isEmpty()) {
+                throw new IllegalArgumentException("No validator registered for: " + effectiveValAddr);
+            }
+            Validator v = valOpt.get();
+            BigDecimal curStake = v.getStakedAmount() != null ? v.getStakedAmount() : BigDecimal.ZERO;
+            BigInteger requestedAmount = tx.getParsedPayload() != null && tx.getParsedPayload().getAmount() != null
+                    ? tx.getParsedPayload().getAmount() : BigInteger.ZERO;
+
+            BigInteger unstakeAmount;
+            if (requestedAmount.compareTo(BigInteger.ZERO) == 0 || requestedAmount.compareTo(curStake.toBigInteger()) >= 0) {
+                unstakeAmount = curStake.toBigInteger();
+            } else {
+                unstakeAmount = requestedAmount;
+            }
+
+            BigDecimal remainingStake = curStake.subtract(new BigDecimal(unstakeAmount));
+            v.setStakedAmount(remainingStake);
+            if (remainingStake.compareTo(BigDecimal.valueOf(minimumStake)) < 0) {
+                v.setStatus(Validator.ValidatorStatus.UNBONDING);
+                v.setUnbondingStartAt(now);
+            }
+            if (validatorRepository != null) {
+                validatorRepository.save(v);
+            }
+
+            // Deduct unstakeAmount from Staking Escrow Account
+            String stakingEscrowAddr = STAKING_ESCROW_ADDRESS;
+            Account escrowAccount = accountService.getAccountForUpdate(network, stakingEscrowAddr);
+            if (escrowAccount != null) {
+                BigInteger escrowCurBal = new BigInteger(escrowAccount.getBalance());
+                BigInteger newEscrowBal = escrowCurBal.compareTo(unstakeAmount) >= 0
+                        ? escrowCurBal.subtract(unstakeAmount) : BigInteger.ZERO;
+                accountService.updateAccountInPlace(escrowAccount, network, stakingEscrowAddr,
+                        newEscrowBal, escrowAccount.getNonce());
+            }
+
+            // Return unstaked amount to sender's liquid balance (minus tx fee)
+            BigInteger newBal = currentBal.subtract(fee).add(unstakeAmount);
+            fromState.setBalance(newBal.toString());
+            fromState.setNonce(nonceFromUser.longValue());
+            accountService.updateAccountInPlace(fromState, network, tx.getFromAddr20(),
+                    newBal, fromState.getNonce());
+
+            String amtStr = unstakeAmount.toString();
+            String feeStr = fee.toString();
+
+            // Ledger: sender sees UNSTAKE, escrow sees UNSTAKE_RETURN
+            txLedgerService.recordEntry(network, txHash,
+                    tx.getFromAddr20(), "UNSTAKE",
+                    amtStr, feeStr, tx.getFromAddr20(), stakingEscrowAddr, null, now);
+            txLedgerService.recordEntry(network, txHash,
+                    stakingEscrowAddr, "UNSTAKE_RETURN",
+                    amtStr, "0", stakingEscrowAddr, tx.getFromAddr20(), null, now);
+
+            log.info("[UNSTAKE][{}] Address {} unstaked {}. Remaining stake: {}, status: {}",
+                    network, effectiveValAddr, unstakeAmount, v.getStakedAmount(), v.getStatus());
 
         } else {
             throw new IllegalArgumentException("Unknown TxType: " + tx.getType());

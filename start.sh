@@ -5,7 +5,7 @@
 
 set -e
 
-PROJECT_DIR="/home/noob_coder/Desktop/M3RWallet (Copy 2)/springboot"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJECT_DIR"
 
 echo "========================================="

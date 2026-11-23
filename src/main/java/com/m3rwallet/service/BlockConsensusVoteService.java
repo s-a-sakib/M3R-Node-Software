@@ -52,12 +52,35 @@ public class BlockConsensusVoteService {
     ) {}
 
     private final Map<String, Map<String, Object>> certificateCache = new ConcurrentHashMap<>();
+    private final Map<String, String> castVotes = new ConcurrentHashMap<>();
     private volatile Map<String, Object> lastCertificate;
 
     public String certificateKey(String network, Long height, String hash) {
         String net = (network == null || network.isBlank()) ? "mainnet" : network.trim().toLowerCase();
         String h = (hash == null) ? "" : hash.trim().toLowerCase();
         return net + ":" + height + ":" + h;
+    }
+
+    public String voteKey(String network, Long height) {
+        String net = (network == null || network.isBlank()) ? "mainnet" : network.trim().toLowerCase();
+        return net + ":" + height;
+    }
+
+    public boolean hasVotedDifferent(String network, Long height, String hash) {
+        if (height == null || hash == null) return false;
+        String existing = castVotes.get(voteKey(network, height));
+        return existing != null && !existing.equalsIgnoreCase(hash.trim());
+    }
+
+    public void registerVote(String network, Long height, String hash) {
+        if (height != null && hash != null && !hash.isBlank()) {
+            castVotes.put(voteKey(network, height), hash.trim().toLowerCase());
+        }
+    }
+
+    public String getVotedHash(String network, Long height) {
+        if (height == null) return null;
+        return castVotes.get(voteKey(network, height));
     }
 
     public Map<String, Object> getCertificate(String network, Long height, String hash) {
@@ -97,6 +120,11 @@ public class BlockConsensusVoteService {
         if (block == null) {
             return new VoteCollectionResult(false, null, null, network, null, null, "Block is null");
         }
+        if (hasVotedDifferent(network, block.getBlockHeight(), block.getBlockHash())) {
+            log.warn("[CONSENSUS] Cannot propose block {} (hash={}): already voted for {} at this height",
+                    block.getBlockHeight(), block.getBlockHash(), getVotedHash(network, block.getBlockHeight()));
+            return new VoteCollectionResult(false, block.getBlockHeight(), block.getBlockHash(), network, null, null, "Equivocation: already voted for different block at this height");
+        }
         try {
             List<String> peers = (consensusProperties != null) ? consensusProperties.getPeers() : List.of();
             String myAddr = nodeIdentityService != null ? nodeIdentityService.getNodeAddress() : "";
@@ -131,6 +159,7 @@ public class BlockConsensusVoteService {
             // Proposer always votes YES for its own valid proposal
             if (myAddr != null && !myAddr.isBlank() && activeWeights.containsKey(myAddr)) {
                 rawYesVoters.add(myAddr);
+                registerVote(network, block.getBlockHeight(), block.getBlockHash());
                 if (nodeIdentityService != null && nodeIdentityService.isPrivateKeyBacked()) {
                     try {
                         String canonical = "BLOCK_VOTE|" + network + "|" + block.getBlockHeight() + "|" + block.getBlockHash() + "|" + myAddr;

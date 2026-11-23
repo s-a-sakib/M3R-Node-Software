@@ -1,12 +1,12 @@
 package com.m3rwallet.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.m3rwallet.config.ConsensusProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 
+import java.net.http.HttpClient;
 import java.time.Duration;
 
 @Configuration
@@ -14,16 +14,19 @@ public class BeanConfig {
 
     @Bean
     public ObjectMapper objectMapper() {
-        ObjectMapper mapper = new ObjectMapper();
-        return mapper;
+        return new ObjectMapper();
     }
 
     @Bean
-    public RestTemplate restTemplate(RestTemplateBuilder builder, ConsensusProperties consensusProperties) {
+    public RestTemplate restTemplate(ConsensusProperties consensusProperties) {
         Duration timeout = Duration.ofMillis(consensusProperties.getTimeoutMs());
-        return builder
-                .setConnectTimeout(timeout)
-                .setReadTimeout(timeout)
+        HttpClient httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .connectTimeout(timeout)
+                .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
+        JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(httpClient);
+        factory.setReadTimeout(timeout);
+        return new RestTemplate(factory);
     }
 }

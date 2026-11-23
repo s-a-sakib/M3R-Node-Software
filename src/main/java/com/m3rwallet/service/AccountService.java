@@ -42,7 +42,7 @@ public class AccountService {
     /**
      * Get account for update (for transaction locking)
      */
-    @Transactional(isolation = Isolation.SERIALIZABLE)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Account getAccountForUpdate(String network, String address) {
         Optional<Account> acc = accountRepository.findForUpdate(network, address);
         return acc.orElse(null);

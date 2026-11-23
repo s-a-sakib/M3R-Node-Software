@@ -12,6 +12,13 @@ import java.util.Arrays;
 @Slf4j
 public class TxDecoder {
 
+    public static final int TYPE_TRANSFER = 0;
+    public static final int TYPE_ESCROW_CREATE = 1;
+    public static final int TYPE_ESCROW_RELEASE = 2;
+    public static final int TYPE_ESCROW_REFUND = 3;
+    public static final int TYPE_STAKE = 4;
+    public static final int TYPE_UNSTAKE = 5;
+
     @Data
     @Builder
     public static class ParsedPayload {
@@ -132,6 +139,34 @@ public class TxDecoder {
                 byte[] escrowIdBits = new byte[32]; payloadBf.get(escrowIdBits); payloadObj.setEscrowId(Hex.encodeHexString(escrowIdBits));
                 byte[] toAddrBits = new byte[20]; payloadBf.get(toAddrBits); payloadObj.setToAddr(Hex.encodeHexString(toAddrBits));
                 payloadObj.setAmount(getUnsignedLongAsBigInteger(payloadBf));
+            } else if (type == TYPE_STAKE) { // STAKE
+                if (payloadBytes.length < 8) {
+                    return ParsedTx.builder().valid(false).error("Stake payload too short: " + payloadBytes.length + " (need at least 8)").build();
+                }
+                if (payloadBytes.length >= 28) {
+                    byte[] toAddrBits = new byte[20];
+                    payloadBf.get(toAddrBits);
+                    payloadObj.setToAddr(Hex.encodeHexString(toAddrBits));
+                    payloadObj.setAmount(getUnsignedLongAsBigInteger(payloadBf));
+                } else {
+                    payloadObj.setToAddr(fromAddr20);
+                    payloadObj.setAmount(getUnsignedLongAsBigInteger(payloadBf));
+                }
+            } else if (type == TYPE_UNSTAKE) { // UNSTAKE
+                if (payloadBytes.length == 0) {
+                    payloadObj.setToAddr(fromAddr20);
+                    payloadObj.setAmount(BigInteger.ZERO);
+                } else if (payloadBytes.length >= 28) {
+                    byte[] toAddrBits = new byte[20];
+                    payloadBf.get(toAddrBits);
+                    payloadObj.setToAddr(Hex.encodeHexString(toAddrBits));
+                    payloadObj.setAmount(getUnsignedLongAsBigInteger(payloadBf));
+                } else if (payloadBytes.length >= 8) {
+                    payloadObj.setToAddr(fromAddr20);
+                    payloadObj.setAmount(getUnsignedLongAsBigInteger(payloadBf));
+                } else {
+                    return ParsedTx.builder().valid(false).error("Unstake payload too short: " + payloadBytes.length).build();
+                }
             } else {
                 return ParsedTx.builder().valid(false).error("Unknown transaction type: " + type).build();
             }

@@ -36,6 +36,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.concurrent.CompletableFuture;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -191,6 +194,28 @@ public class WalletController {
         }
     }
 
+    @PostMapping("/{network}/tx/submit-batch")
+    public ResponseEntity<List<TxResponse>> submitTransactionsBatch(
+            @PathVariable String network,
+            @RequestBody List<TxSubmitRequest> requests) {
+        if (requests == null || requests.isEmpty()) {
+            return ResponseEntity.badRequest().body(Collections.emptyList());
+        }
+        if (nodeConsensusService.isEnabled()) {
+            return ResponseEntity.ok(nodeConsensusService.submitBatchWithConsensus(network, requests));
+        }
+        List<TxResponse> responses = new ArrayList<>(requests.size());
+        for (TxSubmitRequest req : requests) {
+            try {
+                String txHash = walletService.submitTransaction(network, req.getRawTxHex(), req.getPubKeyCompressedHex());
+                responses.add(TxResponse.builder().status("ACCEPTED").txHash(txHash).message("OK").build());
+            } catch (Exception e) {
+                responses.add(TxResponse.builder().status("REJECTED").message(e.getMessage()).build());
+            }
+        }
+        return ResponseEntity.ok(responses);
+    }
+
     @PostMapping("/{network}/node/tx/validate")
     public ResponseEntity<TxResponse> validateNodeTransaction(
             @PathVariable String network,
@@ -230,6 +255,46 @@ public class WalletController {
                     .message("Internal validation error")
                     .build());
         }
+    }
+
+    @PostMapping("/{network}/node/tx/validate-batch")
+    public ResponseEntity<List<TxResponse>> validateNodeTransactionBatch(
+            @PathVariable String network,
+            @RequestBody List<TxSubmitRequest> requests,
+            @RequestHeader(value = NodeConsensusService.CONSENSUS_TOKEN_HEADER, required = false) String token) {
+        if (!isConsensusTokenAllowed(token)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        List<TxResponse> responses = new ArrayList<>(requests != null ? requests.size() : 0);
+        if (requests != null) {
+            for (TxSubmitRequest request : requests) {
+                TxResponse requestError = validateSubmitRequest(request);
+                if (requestError != null) {
+                    responses.add(requestError);
+                    continue;
+                }
+                try {
+                    String txHash = walletService.validateTransaction(network, request.getRawTxHex(), request.getPubKeyCompressedHex());
+                    responses.add(TxResponse.builder()
+                            .status("ACCEPTED")
+                            .txHash(txHash)
+                            .validatorAddress(nodeIdentityService.getAddressOrUnknown())
+                            .message("OK")
+                            .build());
+                } catch (IllegalArgumentException e) {
+                    responses.add(TxResponse.builder()
+                            .status("REJECTED")
+                            .message(e.getMessage())
+                            .build());
+                } catch (Exception e) {
+                    responses.add(TxResponse.builder()
+                            .status("REJECTED")
+                            .message("Internal validation error")
+                            .build());
+                }
+            }
+        }
+        return ResponseEntity.ok(responses);
     }
 
     @PostMapping("/{network}/node/tx/execute")
@@ -274,6 +339,50 @@ public class WalletController {
                     .message("Internal execute error")
                     .build());
         }
+    }
+
+    @PostMapping("/{network}/node/tx/execute-batch")
+    public ResponseEntity<List<TxResponse>> executeNodeTransactionBatch(
+            @PathVariable String network,
+            @RequestBody List<TxSubmitRequest> requests,
+            @RequestHeader(value = NodeConsensusService.CONSENSUS_TOKEN_HEADER, required = false) String token) {
+        if (!isConsensusTokenAllowed(token)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        List<TxResponse> responses = new ArrayList<>(requests != null ? requests.size() : 0);
+        if (requests != null) {
+            for (TxSubmitRequest request : requests) {
+                TxResponse requestError = validateSubmitRequest(request);
+                if (requestError != null) {
+                    responses.add(requestError);
+                    continue;
+                }
+                try {
+                    String txHash = walletService.executeTransaction(
+                            network,
+                            request.getRawTxHex(),
+                            request.getPubKeyCompressedHex(),
+                            request.getBroadcasterAddress());
+                    responses.add(TxResponse.builder()
+                            .status("ACCEPTED")
+                            .txHash(txHash)
+                            .message("OK")
+                            .build());
+                } catch (IllegalArgumentException e) {
+                    responses.add(TxResponse.builder()
+                            .status("REJECTED")
+                            .message(e.getMessage())
+                            .build());
+                } catch (Exception e) {
+                    log.error("[NODE/EXECUTE-BATCH][{}] Server Error: ", network, e);
+                    responses.add(TxResponse.builder()
+                            .status("REJECTED")
+                            .message("Internal execute error")
+                            .build());
+                }
+            }
+        }
+        return ResponseEntity.ok(responses);
     }
 
     private TxResponse validateSubmitRequest(TxSubmitRequest request) {
@@ -671,7 +780,9 @@ public class WalletController {
                             l.getType().equals("SEND")
                                     || l.getType().equals("ESCROW_CREATE")
                                     || l.getType().equals("ESCROW_RELEASE")
-                                    || l.getType().equals("ESCROW_REFUND")))
+                                    || l.getType().equals("ESCROW_REFUND")
+                                    || l.getType().equals("STAKE")
+                                    || l.getType().equals("UNSTAKE")))
                     .findFirst();
             TxLedger ledger = primary.orElse(ledgerEntries.get(0));
             txView.putIfAbsent("sender", AddressUtil.toDisplayAddress(ledger.getFromAddr()));
@@ -759,9 +870,18 @@ public class WalletController {
                 violations.add("INVALID_PROPOSER");
             }
 
-            // Check 3: Not already a block at this height
-            if (blockHeight != null && blockRepo.existsById(blockHeight)) {
-                violations.add("HEIGHT_ALREADY_EXISTS");
+            // Check 3: Prevent equivocation / double voting
+            if (blockHeight != null) {
+                Optional<Block> existing = blockRepo.findByBlockHeightAndNetwork(blockHeight, network);
+                if (existing.isPresent()) {
+                    String existingHash = existing.get().getBlockHash();
+                    if (existingHash != null && !existingHash.equalsIgnoreCase(blockHash)) {
+                        violations.add("HEIGHT_ALREADY_COMMITTED_DIFFERENT_HASH");
+                    }
+                }
+                if (blockConsensusVoteService != null && blockConsensusVoteService.hasVotedDifferent(network, blockHeight, blockHash)) {
+                    violations.add("EQUIVOCATION_ALREADY_VOTED_DIFFERENT_HASH");
+                }
             }
 
             // Check 4: Timestamp sanity
@@ -771,6 +891,9 @@ public class WalletController {
             }
 
             boolean vote = violations.isEmpty();
+            if (vote && blockConsensusVoteService != null && blockHeight != null && blockHash != null) {
+                blockConsensusVoteService.registerVote(network, blockHeight, blockHash);
+            }
 
             String signatureHex = "";
             String pubKeyHex = "";
@@ -840,6 +963,32 @@ public class WalletController {
         }
     }
 
+    @PostMapping("/{network}/validator/stake")
+    @ResponseBody
+    public ResponseEntity<?> stakeTransaction(
+            @PathVariable String network,
+            @RequestBody TxSubmitRequest request) {
+        if (nodeConsensusService == null) {
+            return ResponseEntity.internalServerError()
+                    .body(Map.of("error", "Consensus service unavailable"));
+        }
+        var resp = nodeConsensusService.submitWithConsensus(network, request);
+        return ResponseEntity.ok(resp);
+    }
+
+    @PostMapping("/{network}/validator/unstake")
+    @ResponseBody
+    public ResponseEntity<?> unstakeTransaction(
+            @PathVariable String network,
+            @RequestBody TxSubmitRequest request) {
+        if (nodeConsensusService == null) {
+            return ResponseEntity.internalServerError()
+                    .body(Map.of("error", "Consensus service unavailable"));
+        }
+        var resp = nodeConsensusService.submitWithConsensus(network, request);
+        return ResponseEntity.ok(resp);
+    }
+
     @PostMapping("/{network}/validator/receive")
     @ResponseBody
     public ResponseEntity<?> receiveValidator(
@@ -869,11 +1018,130 @@ public class WalletController {
                 ));
             }
 
-            // F-03 REMEDIATION: Unauthenticated peer JSON cannot create active validators or set arbitrary stakes.
-            // Registrations must be authoritatively registered through local consensus/balance pipeline.
-            log.warn("[SECURITY][VALIDATOR SYNC] Rejected unauthenticated peer validator registration attempt for {} on {}", address, network);
-            return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
-                    .body(Map.of("error", "Unauthenticated peer validator registration is prohibited"));
+            // Cryptographic proof verification required for new validator registrations from peers
+            String publicKeyHex = body.get("publicKey") == null ? null : String.valueOf(body.get("publicKey"));
+            String signatureHex = body.get("signature") == null ? null : String.valueOf(body.get("signature"));
+            String timestamp = body.get("timestamp") == null ? null : String.valueOf(body.get("timestamp"));
+
+            if (publicKeyHex == null || publicKeyHex.isBlank() ||
+                signatureHex == null || signatureHex.isBlank() ||
+                timestamp == null || timestamp.isBlank()) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected unauthenticated peer validator registration attempt for {} on {} — missing cryptographic proof", address, network);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Cryptographic proof required (publicKey, signature, timestamp)"));
+            }
+
+            // 1. Validate public key
+            byte[] pubKeyBytes = org.apache.commons.codec.binary.Hex.decodeHex(publicKeyHex.trim());
+            if (!com.m3rwallet.util.CryptoUtil.isValidSecp256k1PublicKey(pubKeyBytes)) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Invalid secp256k1 public key from peer for {}", address);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Invalid public key"));
+            }
+
+            // 2. Verify public key derives to the claimed address
+            String derivedAddress = com.m3rwallet.util.AddressUtil.deriveAddressFromPublicKey(pubKeyBytes);
+            if (derivedAddress == null || !derivedAddress.equals(address)) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Address mismatch: {} claimed but pubKey derives to {}", address, derivedAddress);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Public key does not match claimed address"));
+            }
+
+            // 3. Verify signature
+            String signingPayload = address + "|" + network + "|" + stakeStr + "|" + timestamp;
+            byte[] dataToVerify = com.m3rwallet.util.CryptoUtil.keccak256(signingPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] signatureBytes = org.apache.commons.codec.binary.Hex.decodeHex(signatureHex.trim());
+
+            if (!com.m3rwallet.util.CryptoUtil.verifyRawSecp256k1Signature(dataToVerify, signatureBytes, pubKeyBytes)) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Signature verification failed for {} on {}", address, network);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Signature verification failed"));
+            }
+
+            // 4. Check timestamp freshness (reject if older than 5 minutes)
+            long ts = Long.parseLong(timestamp);
+            long age = Math.abs(System.currentTimeMillis() - ts);
+            if (age > 300_000L) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Stale timestamp for {} (age={}ms)", address, age);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Timestamp too old"));
+            }
+
+            // 5. Solution B: Verify on-chain account balance and minimum stake
+            java.math.BigDecimal stake = new java.math.BigDecimal(stakeStr);
+            long minStake = 1000L;
+            if (stake.compareTo(java.math.BigDecimal.valueOf(minStake)) < 0) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — stake {} below minimum {}",
+                        address, stake, minStake);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.BAD_REQUEST)
+                        .body(Map.of("error", "Stake below minimum: " + stake));
+            }
+
+            String hex20Addr = com.m3rwallet.util.AddressUtil.resolveToHex20(address);
+            java.util.Optional<com.m3rwallet.entity.Account> accountOpt = java.util.Optional.empty();
+            if (accountRepository != null) {
+                if (hex20Addr != null) {
+                    accountOpt = accountRepository.findByNetworkAndAddress(network, hex20Addr);
+                }
+                if (accountOpt.isEmpty()) {
+                    accountOpt = accountRepository.findByNetworkAndAddress(network, address);
+                }
+            }
+
+            if (accountOpt.isEmpty()) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — account does not exist on-chain", address);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Validator account does not exist on-chain"));
+            }
+
+            java.math.BigDecimal availableBalance = new java.math.BigDecimal(accountOpt.get().getBalance());
+            if (availableBalance.compareTo(stake) < 0) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — requested stake {} exceeds available on-chain balance {}",
+                        address, stake, availableBalance);
+                return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                        .body(Map.of("error", "Insufficient on-chain balance for requested stake"));
+            }
+
+            // Lock stake: deduct from account and credit into Staking Escrow Account
+            com.m3rwallet.entity.Account acc = accountOpt.get();
+            acc.setBalance(availableBalance.subtract(stake).toString());
+            accountRepository.save(acc);
+
+            String escrowAddr = WalletService.STAKING_ESCROW_ADDRESS;
+            java.util.Optional<com.m3rwallet.entity.Account> escrowOpt = accountRepository.findByNetworkAndAddress(network, escrowAddr);
+            com.m3rwallet.entity.Account escrowAcc = escrowOpt.orElseGet(() -> {
+                com.m3rwallet.entity.Account na = new com.m3rwallet.entity.Account();
+                na.setNetwork(network);
+                na.setAddress(escrowAddr);
+                na.setBalance("0");
+                na.setNonce(0L);
+                return na;
+            });
+            java.math.BigDecimal newEscrowBal = new java.math.BigDecimal(escrowAcc.getBalance()).add(stake);
+            escrowAcc.setBalance(newEscrowBal.toString());
+            accountRepository.save(escrowAcc);
+
+            // Cryptographic proof and on-chain balance verified — register the peer validator
+            Validator v = Validator.builder()
+                    .address(address)
+                    .network(network)
+                    .stakedAmount(stake)
+                    .reliabilityScoreScaled(0L)
+                    .totalProposals(0L)
+                    .successfulProposals(0L)
+                    .corruptedProposals(0L)
+                    .status(Validator.ValidatorStatus.ACTIVE)
+                    .registeredAt(System.currentTimeMillis())
+                    .build();
+            validatorRepo.save(v);
+            log.info("[VALIDATOR SYNC] Accepted verified peer validator {} on {} with verified balance {} (stake={})",
+                    address, network, availableBalance, stake);
+
+            return ResponseEntity.ok(Map.of(
+                    "status", "ACCEPTED",
+                    "address", address,
+                    "message", "Validator registered via cryptographic proof and on-chain balance verification"
+            ));
         } catch (Exception e) {
             log.error("Error receiving validator: {}", e.getMessage());
             return ResponseEntity.internalServerError()

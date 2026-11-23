@@ -62,6 +62,13 @@ public class BlockBroadcastService {
     @Lazy
     private BlockScheduler blockScheduler;
 
+    @Autowired(required = false)
+    private SlashDetectionService slashDetectionService;
+
+    public void setSlashDetectionService(SlashDetectionService slashDetectionService) {
+        this.slashDetectionService = slashDetectionService;
+    }
+
     private final BlockRepository blockRepo;
     private final BlockTransactionRepository blockTxRepo;
     private final MempoolService mempoolService;
@@ -262,10 +269,24 @@ public class BlockBroadcastService {
                     return Map.of("status", "ALREADY_KNOWN", "blockHeight", blockHeight);
                 }
                 // Different hash at same height — report fork conflict and let sync resolve it
+                Block existing = existingAtHeight.get();
                 log.warn("[RECEIVE] Fork conflict at height {} — local={} incoming={}",
-                        blockHeight, existingAtHeight.get().getBlockHash(), blockHash);
+                        blockHeight, existing.getBlockHash(), blockHash);
+
+                String incomingProposer = toStringValue(payload.get("proposerAddress"));
+                if (existing.getProposerAddress() != null && incomingProposer != null
+                        && existing.getProposerAddress().equalsIgnoreCase(incomingProposer)
+                        && slashDetectionService != null) {
+                    log.warn("[BYZANTINE EQUIVOCATION] Proposer {} proposed conflicting blocks at height {}! Slashing validator.",
+                            incomingProposer, blockHeight);
+                    slashDetectionService.slash(incomingProposer, effectiveNetwork,
+                            com.m3rwallet.entity.SlashEvent.SlashReason.EQUIVOCATION,
+                            com.m3rwallet.entity.SlashEvent.SlashSeverity.SEVERE, blockHeight,
+                            "Fork equivocation at height " + blockHeight + ": local=" + existing.getBlockHash() + " incoming=" + blockHash);
+                }
+
                 return Map.of("status", "FORK_CONFLICT", "blockHeight", blockHeight,
-                        "localHash", existingAtHeight.get().getBlockHash());
+                        "localHash", existing.getBlockHash());
             }
             if (blockRepo.findByBlockHashAndNetwork(blockHash, effectiveNetwork).isPresent()) {
                 return Map.of("status", "ALREADY_KNOWN", "blockHeight", blockHeight);
@@ -341,6 +362,9 @@ public class BlockBroadcastService {
             }
 
             blockRepo.save(block);
+            if (blockConsensusVoteService != null) {
+                blockConsensusVoteService.registerVote(effectiveNetwork, blockHeight, blockHash);
+            }
             try {
                 if (blockScheduler != null) {
                     blockScheduler.markSlotFilled(block.getSlotNumber());
@@ -360,6 +384,9 @@ public class BlockBroadcastService {
                 try {
                     feeDistributionService.distributeBlockFees(block, effectiveNetwork);
                     blockRepo.save(block);
+            if (blockConsensusVoteService != null) {
+                blockConsensusVoteService.registerVote(effectiveNetwork, blockHeight, blockHash);
+            }
                 } catch (Exception e) {
                     log.warn("Could not distribute received block {} fees: {}", blockHeight, e.getMessage());
                 }

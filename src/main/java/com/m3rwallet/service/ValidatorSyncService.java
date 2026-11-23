@@ -3,8 +3,11 @@ package com.m3rwallet.service;
 import com.m3rwallet.config.ConsensusProperties;
 import com.m3rwallet.entity.Validator;
 import com.m3rwallet.repository.ValidatorRepository;
+import com.m3rwallet.util.AddressUtil;
+import com.m3rwallet.util.CryptoUtil;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.codec.binary.Hex;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -12,6 +15,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,8 +33,17 @@ public class ValidatorSyncService {
     @Autowired
     private ValidatorRepository validatorRepository;
 
+    @Autowired
+    private com.m3rwallet.repository.AccountRepository accountRepository;
+
+    @Autowired
+    private NodeIdentityService nodeIdentityService;
+
     @Value("${app.blockchain.network:mainnet}")
     private String network;
+
+    @Value("${app.validator.minimum-stake:1000}")
+    private long minimumStake;
 
     @PostConstruct
     public void startupValidatorSync() {
@@ -64,12 +77,22 @@ public class ValidatorSyncService {
                 return;
             }
 
+            // Build the canonical signing payload: address|network|stakeAmount|timestamp
+            String timestamp = String.valueOf(now);
+            String signingPayload = v.getAddress() + "|" + v.getNetwork() + "|" + v.getStakedAmount().toString() + "|" + timestamp;
+            byte[] dataToSign = CryptoUtil.keccak256(signingPayload.getBytes(StandardCharsets.UTF_8));
+            byte[] signature = nodeIdentityService.signData(dataToSign);
+            String signatureHex = Hex.encodeHexString(signature);
+            String publicKeyHex = nodeIdentityService.getNodePublicKey();
+
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("address", v.getAddress());
             payload.put("network", v.getNetwork());
             payload.put("stakeAmount", v.getStakedAmount().toString());
             payload.put("reliabilityScoreScaled", v.getReliabilityScoreScaled());
-            payload.put("publicKey", "");
+            payload.put("publicKey", publicKeyHex);
+            payload.put("signature", signatureHex);
+            payload.put("timestamp", timestamp);
             payload.put("source", "peer-sync");
 
             for (String peer : peers) {
@@ -149,32 +172,154 @@ public class ValidatorSyncService {
     boolean savePeerValidator(Map<?, ?> validatorMap) {
         try {
             String address = stringValue(validatorMap.get("address"));
-            String validatorNetwork = stringValue(validatorMap.get("network"));
+            String rawNetwork = stringValue(validatorMap.get("network"));
+            final String validatorNetwork = (rawNetwork == null || rawNetwork.isBlank()) ? network : rawNetwork;
             if (address == null || address.isBlank()) {
                 return false;
-            }
-            if (validatorNetwork == null || validatorNetwork.isBlank()) {
-                validatorNetwork = network;
             }
             if (!network.equals(validatorNetwork)) {
                 return false;
             }
             var existing = validatorRepository.findByAddressAndNetwork(address, validatorNetwork);
             if (existing.isPresent()) {
-                // F-03 REMEDIATION: Local validator stake, reliability, and proposal counters
-                // are authoritative and derived strictly from local registration, balance locks,
-                // and finalized blocks. Unauthenticated peer-supplied JSON MUST NEVER overwrite them.
                 log.debug("[VALIDATOR SYNC] Validator {} exists locally. Preserving authoritative local state.", address);
                 return true;
-            } else {
-                // F-03 REMEDIATION: Unknown validators reported by unauthenticated peer JSON
-                // MUST NOT be activated or assigned arbitrary stake or voting weight.
-                // Registrations must occur through authoritative local registration or cryptographically verified transactions.
-                log.warn("[SECURITY][VALIDATOR SYNC] Rejected unauthenticated peer validator registration for {}", address);
+            }
+
+            // Cryptographic proof verification for new validator registrations from peers
+            String publicKeyHex = stringValue(validatorMap.get("publicKey"));
+            String signatureHex = stringValue(validatorMap.get("signature"));
+            String timestamp = stringValue(validatorMap.get("timestamp"));
+            String stakeAmount = stringValue(validatorMap.get("stakeAmount"));
+
+            if (!verifyCryptographicProof(address, validatorNetwork, stakeAmount, timestamp, publicKeyHex, signatureHex)) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — cryptographic proof verification failed", address);
                 return false;
             }
+
+            // Solution B: Verify on-chain account balance and minimum stake
+            BigDecimal stake = parseStake(stakeAmount);
+            if (stake.compareTo(BigDecimal.valueOf(minimumStake)) < 0) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — stake {} below minimum {}",
+                        address, stake, minimumStake);
+                return false;
+            }
+
+            String hex20Addr = AddressUtil.resolveToHex20(address);
+            java.util.Optional<com.m3rwallet.entity.Account> accountOpt = java.util.Optional.empty();
+            if (accountRepository != null) {
+                if (hex20Addr != null) {
+                    accountOpt = accountRepository.findByNetworkAndAddress(validatorNetwork, hex20Addr);
+                }
+                if (accountOpt.isEmpty()) {
+                    accountOpt = accountRepository.findByNetworkAndAddress(validatorNetwork, address);
+                }
+            }
+
+            if (accountOpt.isEmpty()) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — account does not exist on-chain", address);
+                return false;
+            }
+
+            BigDecimal availableBalance = new BigDecimal(accountOpt.get().getBalance());
+            if (availableBalance.compareTo(stake) < 0) {
+                log.warn("[SECURITY][VALIDATOR SYNC] Rejected peer validator {} — requested stake {} exceeds available on-chain balance {}",
+                        address, stake, availableBalance);
+                return false;
+            }
+
+            // Lock stake: deduct from account and credit into Staking Escrow Account
+            com.m3rwallet.entity.Account acc = accountOpt.get();
+            acc.setBalance(availableBalance.subtract(stake).toString());
+            accountRepository.save(acc);
+
+            String escrowAddr = WalletService.STAKING_ESCROW_ADDRESS;
+            java.util.Optional<com.m3rwallet.entity.Account> escrowOpt = accountRepository.findByNetworkAndAddress(validatorNetwork, escrowAddr);
+            com.m3rwallet.entity.Account escrowAcc = escrowOpt.orElseGet(() -> {
+                com.m3rwallet.entity.Account na = new com.m3rwallet.entity.Account();
+                na.setNetwork(validatorNetwork);
+                na.setAddress(escrowAddr);
+                na.setBalance("0");
+                na.setNonce(0L);
+                return na;
+            });
+            java.math.BigDecimal newEscrowBal = new java.math.BigDecimal(escrowAcc.getBalance()).add(stake);
+            escrowAcc.setBalance(newEscrowBal.toString());
+            accountRepository.save(escrowAcc);
+
+            // Proof and on-chain balance verified: register the validator locally
+            Validator v = Validator.builder()
+                    .address(address)
+                    .network(validatorNetwork)
+                    .stakedAmount(stake)
+                    .reliabilityScoreScaled(0L)
+                    .totalProposals(0L)
+                    .successfulProposals(0L)
+                    .corruptedProposals(0L)
+                    .status(Validator.ValidatorStatus.ACTIVE)
+                    .registeredAt(System.currentTimeMillis())
+                    .build();
+            validatorRepository.save(v);
+            log.info("[VALIDATOR SYNC] Accepted verified peer validator {} on {} with verified balance {} (stake={})",
+                    address, validatorNetwork, availableBalance, stake);
+            return true;
         } catch (Exception e) {
             log.warn("[VALIDATOR SYNC] Could not save peer validator: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Verifies the cryptographic proof for a peer validator registration.
+     * Checks: signature is valid, public key derives to the claimed address.
+     */
+    private boolean verifyCryptographicProof(String address, String network, String stakeAmount,
+                                              String timestamp, String publicKeyHex, String signatureHex) {
+        try {
+            if (publicKeyHex == null || publicKeyHex.isBlank() ||
+                signatureHex == null || signatureHex.isBlank() ||
+                timestamp == null || timestamp.isBlank() ||
+                stakeAmount == null || stakeAmount.isBlank()) {
+                log.warn("[CRYPTO] Missing cryptographic proof fields for {}", address);
+                return false;
+            }
+
+            // 1. Decode public key and validate it
+            byte[] pubKeyBytes = Hex.decodeHex(publicKeyHex.trim());
+            if (!CryptoUtil.isValidSecp256k1PublicKey(pubKeyBytes)) {
+                log.warn("[CRYPTO] Invalid secp256k1 public key for {}", address);
+                return false;
+            }
+
+            // 2. Verify that the public key derives to the claimed address
+            String derivedAddress = AddressUtil.deriveAddressFromPublicKey(pubKeyBytes);
+            if (derivedAddress == null || !derivedAddress.equals(address)) {
+                log.warn("[CRYPTO] Address mismatch for {}: publicKey derives to {}", address, derivedAddress);
+                return false;
+            }
+
+            // 3. Reconstruct the signing payload and verify the signature
+            String signingPayload = address + "|" + network + "|" + stakeAmount + "|" + timestamp;
+            byte[] dataToVerify = CryptoUtil.keccak256(signingPayload.getBytes(StandardCharsets.UTF_8));
+            byte[] signatureBytes = Hex.decodeHex(signatureHex.trim());
+
+            if (!CryptoUtil.verifyRawSecp256k1Signature(dataToVerify, signatureBytes, pubKeyBytes)) {
+                log.warn("[CRYPTO] Signature verification failed for {}", address);
+                return false;
+            }
+
+            // 4. Check timestamp freshness (reject if older than 5 minutes)
+            long ts = Long.parseLong(timestamp);
+            long age = Math.abs(System.currentTimeMillis() - ts);
+            if (age > 300_000L) {
+                log.warn("[CRYPTO] Stale timestamp for {} (age={}ms)", address, age);
+                return false;
+            }
+
+            log.info("[CRYPTO] Cryptographic proof verified for validator {}", address);
+            return true;
+        } catch (Exception e) {
+            log.warn("[CRYPTO] Proof verification error for {}: {}", address, e.getMessage());
             return false;
         }
     }

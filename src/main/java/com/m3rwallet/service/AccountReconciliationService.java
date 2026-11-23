@@ -39,8 +39,9 @@ public class AccountReconciliationService {
     @Value("${app.reconciliation.apply-peer-snapshots:false}")
     private boolean applyPeerSnapshots;
 
-    @Scheduled(fixedRate = 10000)
+    @Scheduled(fixedRate = 300000, initialDelay = 60000)
     public void reconcileAccounts() {
+        if (!applyPeerSnapshots) return;
         if (consensusProperties == null || !consensusProperties.isEnabled()) return;
 
         String network = defaultNetwork;
@@ -54,6 +55,9 @@ public class AccountReconciliationService {
     }
 
     public void reconcileAccount(String network, String address) {
+        if (!applyPeerSnapshots) {
+            return;
+        }
         if (network == null || network.isBlank() || address == null || address.isBlank()) {
             return;
         }

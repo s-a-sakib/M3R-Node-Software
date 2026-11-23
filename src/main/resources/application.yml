@@ -8,8 +8,8 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       connection-timeout: 30000
-      maximum-pool-size: 20
-      minimum-idle: 5
+      maximum-pool-size: 150
+      minimum-idle: 30
       auto-commit: true
       pool-name: M3R-Pool
   jpa:
@@ -19,7 +19,7 @@ spring:
     show-sql: false
     properties:
       hibernate:
-        format_sql: true
+        format_sql: false
         enable_lazy_load_no_trans: true
   thymeleaf:
     cache: false
@@ -29,12 +29,18 @@ server:
   port: 3000
   servlet:
     context-path: /
+  tomcat:
+    threads:
+      max: 500
+      min-spare: 50
+    max-connections: 2000
+    accept-count: 500
 
 logging:
   level:
     root: INFO
-    com.m3rwallet: DEBUG
-    org.hibernate.SQL: DEBUG
+    com.m3rwallet: INFO
+    org.hibernate.SQL: WARN
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
 
@@ -48,7 +54,7 @@ app:
   genesis-address: NQWWb4huPaqUncdJHFm2FHFjTo1qqLskuq
   consensus:
     enabled: true
-    timeout-ms: 2500
+    timeout-ms: 10000
     shared-secret: "local-test-secret"
     peers:
       - http://localhost:3000

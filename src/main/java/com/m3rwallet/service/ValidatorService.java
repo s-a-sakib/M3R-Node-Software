@@ -515,7 +515,14 @@ public class ValidatorService {
 
         if (requireBalance) {
             try {
-                java.util.Optional<com.m3rwallet.entity.Account> account = accountRepository.findByNetworkAndAddress(network, address);
+                String hex20 = com.m3rwallet.util.AddressUtil.resolveToHex20(address);
+                java.util.Optional<com.m3rwallet.entity.Account> account = java.util.Optional.empty();
+                if (hex20 != null) {
+                    account = accountRepository.findByNetworkAndAddress(network, hex20);
+                }
+                if (account.isEmpty()) {
+                    account = accountRepository.findByNetworkAndAddress(network, address);
+                }
                 java.math.BigDecimal availableBalance = account.map(a -> new java.math.BigDecimal(a.getBalance())).orElse(java.math.BigDecimal.ZERO);
                 if (availableBalance.compareTo(stakeAmount) < 0) {
                     throw new IllegalArgumentException("Insufficient balance to stake. Available: " + availableBalance + " Required: " + stakeAmount);
@@ -525,7 +532,21 @@ public class ValidatorService {
                     java.math.BigDecimal newBalance = new java.math.BigDecimal(acc.getBalance()).subtract(stakeAmount);
                     acc.setBalance(newBalance.toString());
                     accountRepository.save(acc);
-                    log.info("Locked {} stake from account {}", stakeAmount, address);
+
+                    String escrowAddr = WalletService.STAKING_ESCROW_ADDRESS;
+                    java.util.Optional<com.m3rwallet.entity.Account> escrowOpt = accountRepository.findByNetworkAndAddress(network, escrowAddr);
+                    com.m3rwallet.entity.Account escrowAcc = escrowOpt.orElseGet(() -> {
+                        com.m3rwallet.entity.Account na = new com.m3rwallet.entity.Account();
+                        na.setNetwork(network);
+                        na.setAddress(escrowAddr);
+                        na.setBalance("0");
+                        na.setNonce(0L);
+                        return na;
+                    });
+                    java.math.BigDecimal newEscrowBal = new java.math.BigDecimal(escrowAcc.getBalance()).add(stakeAmount);
+                    escrowAcc.setBalance(newEscrowBal.toString());
+                    accountRepository.save(escrowAcc);
+                    log.info("Locked {} stake from account {} into staking escrow {}", stakeAmount, address, escrowAddr);
                 }
             } catch (Exception e) {
                 throw new IllegalArgumentException("Stake registration failed: " + e.getMessage());

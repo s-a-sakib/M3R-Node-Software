@@ -196,4 +196,36 @@ public class ConsensusCertificateConcurrencyTest {
 
         executor.shutdown();
     }
+
+    @Test
+    @DisplayName("Equivocation / double-voting is strictly detected and prevented")
+    void testEquivocationDoubleVotingPrevention() {
+        String network = "mainnet";
+        long height = 6L;
+        String hashA = "0xhash_block_6_proposer_a";
+        String hashB = "0xhash_block_6_proposer_b";
+
+        assertFalse(voteService.hasVotedDifferent(network, height, hashA));
+        assertFalse(voteService.hasVotedDifferent(network, height, hashB));
+
+        // Node votes for Hash A
+        voteService.registerVote(network, height, hashA);
+
+        // Same hash is allowed (idempotent)
+        assertFalse(voteService.hasVotedDifferent(network, height, hashA));
+        assertEquals(hashA, voteService.getVotedHash(network, height));
+
+        // Different hash at same height must be flagged as equivocation!
+        assertTrue(voteService.hasVotedDifferent(network, height, hashB));
+
+        // Attempting to propose Hash B at height 6 when already voted for Hash A must be rejected
+        Block b2 = new Block();
+        b2.setBlockHeight(height);
+        b2.setBlockHash(hashB);
+        b2.setProposerAddress("0xproposer");
+
+        BlockConsensusVoteService.VoteCollectionResult result = voteService.collectConsensusVotes(b2, network);
+        assertFalse(result.consensusReached(), "Must not reach consensus on equivocation attempt");
+        assertTrue(result.failureReason().toLowerCase().contains("equivocation"));
+    }
 }
